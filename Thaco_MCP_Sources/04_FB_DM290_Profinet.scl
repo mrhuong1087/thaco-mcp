@@ -1,0 +1,288 @@
+FUNCTION_BLOCK "FB_DM290_Profinet"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      i_Enable : Bool;
+      i_TriggerReq : Bool;             // Rising edge triggers inspection
+      i_ExpectedCode : String[64];     // Exact string expected from Videojet LPA 9560
+      i_TimeoutMs : DInt;              // Default 800 ms
+      i_PN_StationLost : Bool;         // From OB86
+      i_HW_GoodRead : Bool;            // I0.1 (DM OUT0)
+      i_HW_BadRead : Bool;             // I0.2 (DM OUT1)
+      // PROFINET Slot 2: Acquisition Status (3 bytes)
+      i_PN_AcqStatus : Byte;
+      i_PN_TriggerID : UInt;
+      // PROFINET Slot 4: Results Status (1 byte)
+      i_PN_ResStatus : Byte;
+      // PROFINET Slot 7: Result Data (64 bytes payload)
+      i_PN_ResultID : UInt;
+      i_PN_ResultCode : Word;
+      i_PN_ResultLength : UInt;
+      i_PN_ResultData : Array[0..63] of Byte;
+   END_VAR
+
+   VAR_OUTPUT
+      // PROFINET Slot 1: Acquisition Control (1 byte)
+      q_PN_AcqCtrl : Byte;
+      // PROFINET Slot 3: Results Control (1 byte)
+      q_PN_ResCtrl : Byte;
+      // Hardware backup trigger Q0.1 (DM INPUT-0)
+      q_HW_DM_Trig : Bool;
+      // Inspection result outputs
+      q_Busy : Bool;
+      q_InspectionDone : Bool;         // 1-scan pulse
+      q_Pass : Bool;                   // ReadOK AND exact string match
+      q_BadRead : Bool;                // Camera returned No Read or HW Bad Read
+      q_Mismatch : Bool;               // ReadOK but ReadString <> ExpectedCode
+      q_MissedTrigger : Bool;          // TriggerReady=0, StationLost, or Timeout
+      q_Reject : Bool;                 // Fail-safe reject decision
+      q_ReadString : String[64];
+   END_VAR
+
+   VAR_IN_OUT
+      iq_DB : "UDT_DM290_Data";
+   END_VAR
+
+   VAR
+      stat_State : Int;                // 0=IDLE,10=WAIT_ACK,20=WAIT_RESULT,30=ACK_RESULT,90=FAULT
+      stat_PrevTriggerReq : Bool;
+      stat_LatchedExpected : String[64];
+      stat_PrevResultID : UInt;
+      stat_PN_Trigger : Bool;
+      stat_PN_ResAck : Bool;
+      inst_AckTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      inst_ResTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+   END_VAR
+
+   VAR_TEMP
+      temp_i : Int;
+      temp_Len : Int;
+      temp_b : Byte;
+      temp_c : Char;
+      temp_TrigReady : Bool;
+      temp_TrigAck : Bool;
+      temp_Acquiring : Bool;
+      temp_MissedAcq : Bool;
+      temp_Decoding : Bool;
+      temp_DecodeComplete : Bool;
+      temp_BufferOverrun : Bool;
+      temp_ResAvail : Bool;
+      temp_GenFault : Bool;
+      temp_ReadOK : Bool;
+      temp_Str : String[64];
+      temp_Timeout : Time;
+   END_VAR
+
+   VAR CONSTANT
+      STATE_IDLE : Int := 0;
+      STATE_WAIT_ACK : Int := 10;
+      STATE_WAIT_RESULT : Int := 20;
+      STATE_ACK_RESULT : Int := 30;
+   END_VAR
+
+BEGIN
+   // Decode PROFINET Status bits (Cognex DataMan Industrial Protocols Manual v26.3)
+   #temp_TrigReady      := (#i_PN_AcqStatus AND 16#01) <> 0;
+   #temp_TrigAck        := (#i_PN_AcqStatus AND 16#02) <> 0;
+   #temp_Acquiring      := (#i_PN_AcqStatus AND 16#04) <> 0;
+   #temp_MissedAcq      := (#i_PN_AcqStatus AND 16#08) <> 0;
+
+   #temp_Decoding       := (#i_PN_ResStatus AND 16#01) <> 0;
+   #temp_DecodeComplete := (#i_PN_ResStatus AND 16#02) <> 0;
+   #temp_BufferOverrun  := (#i_PN_ResStatus AND 16#04) <> 0;
+   #temp_ResAvail       := (#i_PN_ResStatus AND 16#08) <> 0;
+   #temp_GenFault       := (#i_PN_ResStatus AND 16#80) <> 0;
+
+   // Mirror to DB_DM290
+   #iq_DB.Status.PN_StationLost   := #i_PN_StationLost;
+   #iq_DB.Status.TriggerReady     := #temp_TrigReady;
+   #iq_DB.Status.TriggerAck       := #temp_TrigAck;
+   #iq_DB.Status.Acquiring        := #temp_Acquiring;
+   #iq_DB.Status.MissedAcq        := #temp_MissedAcq;
+   #iq_DB.Status.TriggerID        := #i_PN_TriggerID;
+   #iq_DB.Status.Decoding         := #temp_Decoding;
+   #iq_DB.Status.DecodeComplete   := #temp_DecodeComplete;
+   #iq_DB.Status.BufferOverrun    := #temp_BufferOverrun;
+   #iq_DB.Status.ResultsAvailable := #temp_ResAvail;
+   #iq_DB.Status.GeneralFault     := #temp_GenFault;
+   #iq_DB.Status.ResultID         := #i_PN_ResultID;
+   #iq_DB.Status.ResultCode       := #i_PN_ResultCode;
+   #iq_DB.Status.ResultLength     := #i_PN_ResultLength;
+
+   IF #i_TimeoutMs < 100 THEN
+      #temp_Timeout := T#800ms;
+   ELSE
+      #temp_Timeout := DINT_TO_TIME(#i_TimeoutMs);
+   END_IF;
+
+   // Clear 1-scan output pulses
+   #q_InspectionDone := FALSE;
+   #q_Pass := FALSE;
+   #q_BadRead := FALSE;
+   #q_Mismatch := FALSE;
+   #q_MissedTrigger := FALSE;
+   #q_Reject := FALSE;
+
+   // Always enable Trigger & Results Buffering when FB is enabled
+   IF NOT #i_Enable THEN
+      #stat_PN_Trigger := FALSE;
+      #stat_PN_ResAck := FALSE;
+      #q_HW_DM_Trig := FALSE;
+      #stat_State := #STATE_IDLE;
+   END_IF;
+
+   CASE #stat_State OF
+      #STATE_IDLE:
+         #stat_PN_Trigger := FALSE;
+         #q_HW_DM_Trig := FALSE;
+         #inst_AckTimer(IN := FALSE, PT := T#500ms);
+         #inst_ResTimer(IN := FALSE, PT := #temp_Timeout);
+
+         // Flush stale buffered result if left over while idle
+         IF #temp_ResAvail THEN
+            #stat_PN_ResAck := TRUE;
+         ELSE
+            #stat_PN_ResAck := FALSE;
+         END_IF;
+
+         IF #i_Enable AND #i_TriggerReq AND NOT #stat_PrevTriggerReq THEN
+            #stat_LatchedExpected := #i_ExpectedCode;
+            #iq_DB.Status.CommTimeout := FALSE;
+
+            // Fail-safe check: Station lost or TriggerReady = 0
+            IF #i_PN_StationLost OR NOT #temp_TrigReady THEN
+               #iq_DB.Status.MissedTriggerCount := #iq_DB.Status.MissedTriggerCount + 1;
+               #iq_DB.Status.FaultID := 16#2001; // Missed Trigger / Not Ready
+               #iq_DB.Status.ReadOK := FALSE;
+               #iq_DB.Status.MatchOK := FALSE;
+               #q_InspectionDone := TRUE;
+               #q_MissedTrigger := TRUE;
+               #q_Reject := TRUE;
+            ELSE
+               #stat_PN_ResAck := FALSE;
+               #stat_PN_Trigger := TRUE;
+               #q_HW_DM_Trig := TRUE;
+               #stat_State := #STATE_WAIT_ACK;
+            END_IF;
+         END_IF;
+
+      #STATE_WAIT_ACK:
+         #inst_AckTimer(IN := TRUE, PT := T#500ms);
+         IF #temp_TrigAck THEN
+            #inst_AckTimer(IN := FALSE, PT := T#500ms);
+            #stat_PN_Trigger := FALSE;
+            #q_HW_DM_Trig := FALSE;
+            #stat_State := #STATE_WAIT_RESULT;
+         ELSIF #temp_MissedAcq OR #inst_AckTimer.Q OR #i_PN_StationLost THEN
+            #inst_AckTimer(IN := FALSE, PT := T#500ms);
+            #stat_PN_Trigger := FALSE;
+            #q_HW_DM_Trig := FALSE;
+            #iq_DB.Status.CommTimeout := TRUE;
+            #iq_DB.Status.MissedTriggerCount := #iq_DB.Status.MissedTriggerCount + 1;
+            #iq_DB.Status.FaultID := 16#2002; // Trigger Ack timeout / Missed Acq
+            #iq_DB.Status.ReadOK := FALSE;
+            #iq_DB.Status.MatchOK := FALSE;
+            #q_InspectionDone := TRUE;
+            #q_MissedTrigger := TRUE;
+            #q_Reject := TRUE;
+            #stat_State := #STATE_IDLE;
+         END_IF;
+
+      #STATE_WAIT_RESULT:
+         #inst_ResTimer(IN := TRUE, PT := #temp_Timeout);
+         IF #temp_ResAvail THEN
+            #inst_ResTimer(IN := FALSE, PT := #temp_Timeout);
+
+            // Copy raw bytes for diagnostics
+            FOR #temp_i := 0 TO 63 DO
+               #iq_DB.RawResultBytes[#temp_i] := #i_PN_ResultData[#temp_i];
+            END_FOR;
+
+            // Parse ResultCode Bit 0 (1=Read, 0=No Read) & Bit 3/4 (Overrun/Overflow)
+            #temp_ReadOK := ((#i_PN_ResultCode AND 16#0001) <> 0)
+                            AND ((#i_PN_ResultCode AND 16#0018) = 0)
+                            AND NOT #i_HW_BadRead;
+
+            // Parse ResultData string (strip CR/LF/NUL)
+            #temp_Str := '';
+            #temp_Len := UINT_TO_INT(#i_PN_ResultLength);
+            IF #temp_Len > 64 THEN
+               #temp_Len := 64;
+            END_IF;
+            IF #temp_Len > 0 THEN
+               FOR #temp_i := 0 TO #temp_Len - 1 DO
+                  #temp_b := #i_PN_ResultData[#temp_i];
+                  IF (#temp_b >= 16#20) AND (#temp_b <= 16#7E) THEN
+                     #temp_c := BYTE_TO_CHAR(#temp_b);
+                     #temp_Str := CONCAT(IN1 := #temp_Str, IN2 := #temp_c);
+                  END_IF;
+               END_FOR;
+            END_IF;
+
+            #iq_DB.Status.ReadOK := #temp_ReadOK;
+            #iq_DB.Status.ReadString := #temp_Str;
+            #q_ReadString := #temp_Str;
+            #stat_PrevResultID := #i_PN_ResultID;
+
+            IF NOT #temp_ReadOK THEN
+               #iq_DB.Status.MatchOK := FALSE;
+               #iq_DB.Status.FaultID := 16#2003; // Bad Read / No Read
+               #q_BadRead := TRUE;
+               #q_Reject := TRUE;
+            ELSIF (#temp_Str = #stat_LatchedExpected) AND (LEN(#stat_LatchedExpected) > 0) THEN
+               #iq_DB.Status.MatchOK := TRUE;
+               #iq_DB.Status.FaultID := 16#0000;
+               #q_Pass := TRUE;
+               #q_Reject := FALSE;
+            ELSE
+               #iq_DB.Status.MatchOK := FALSE;
+               #iq_DB.Status.FaultID := 16#2004; // Content mismatch vs Videojet
+               #q_Mismatch := TRUE;
+               #q_Reject := TRUE;
+            END_IF;
+
+            #q_InspectionDone := TRUE;
+            #stat_PN_ResAck := TRUE;
+            #stat_State := #STATE_ACK_RESULT;
+
+         ELSIF #inst_ResTimer.Q OR #i_PN_StationLost THEN
+            #inst_ResTimer(IN := FALSE, PT := #temp_Timeout);
+            #iq_DB.Status.CommTimeout := TRUE;
+            #iq_DB.Status.MissedTriggerCount := #iq_DB.Status.MissedTriggerCount + 1;
+            #iq_DB.Status.FaultID := 16#2005; // Decode result timeout
+            #iq_DB.Status.ReadOK := FALSE;
+            #iq_DB.Status.MatchOK := FALSE;
+            #q_InspectionDone := TRUE;
+            #q_MissedTrigger := TRUE;
+            #q_Reject := TRUE;
+            #stat_State := #STATE_IDLE;
+         END_IF;
+
+      #STATE_ACK_RESULT:
+         IF NOT #temp_ResAvail THEN
+            #stat_PN_ResAck := FALSE;
+            #stat_State := #STATE_IDLE;
+         END_IF;
+   ELSE
+      #stat_State := #STATE_IDLE;
+   END_CASE;
+
+   #stat_PrevTriggerReq := #i_TriggerReq;
+
+   // Pack PROFINET Control outputs
+   IF #i_Enable AND NOT #i_PN_StationLost THEN
+      #q_PN_AcqCtrl := 16#01;          // Bit 0: Trigger Enable
+      IF #stat_PN_Trigger THEN
+         #q_PN_AcqCtrl := #q_PN_AcqCtrl OR 16#02; // Bit 1: Trigger
+      END_IF;
+      #q_PN_ResCtrl := 16#01;          // Bit 0: Results Buffer Enable
+      IF #stat_PN_ResAck THEN
+         #q_PN_ResCtrl := #q_PN_ResCtrl OR 16#02; // Bit 1: Results Ack
+      END_IF;
+   ELSE
+      #q_PN_AcqCtrl := 16#00;
+      #q_PN_ResCtrl := 16#00;
+   END_IF;
+
+   #q_Busy := (#stat_State <> #STATE_IDLE);
+END_FUNCTION_BLOCK

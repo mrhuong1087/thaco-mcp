@@ -1,0 +1,435 @@
+FUNCTION_BLOCK "FB_VJ9560_ZipherTCP"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      i_Enable : Bool;
+      i_L1_Data : String[64];
+      i_CmdSendData : Bool;
+      i_CmdStart : Bool;
+      i_CmdStop : Bool;
+      i_CmdClearFaults : Bool;
+      i_CmdEnableAsync : Bool;
+      i_HW_VJ_Online : Bool;           // I0.3
+      i_HW_VJ_Busy : Bool;             // I0.4
+      i_TimeoutMs : DInt;              // Default 3000 ms
+   END_VAR
+
+   VAR_OUTPUT
+      q_Connected : Bool;
+      q_CommFault : Bool;
+      q_DataAckOK : Bool;
+      q_Busy : Bool;
+      q_OverallState : Int;
+      q_ErrorState : Int;
+      q_FaultID : Word;
+   END_VAR
+
+   VAR_IN_OUT
+      iq_DB : "UDT_VJ9560_Data";
+   END_VAR
+
+   VAR
+      stat_State : Int;                // 0=INIT,10=WAIT_CONN,20=INIT_SAN,30=IDLE,40=SEND_TRIG,50=WAIT_RESP,90=FAULT
+      stat_ActiveCmd : Int;            // 1=SAN,2=GST,3=CAF,4=JDA,5=SST_1,6=SST_3,7=SST_4
+      stat_StartSeqPending : Bool;
+      stat_RetryCount : Int;
+      stat_TxLen : UDInt;
+      stat_SendReq : Bool;
+      stat_ConnCont : Bool;
+      stat_RcvEn : Bool;
+      stat_RxAccum : String[128];
+      stat_PrevSendData : Bool;
+      stat_PrevStart : Bool;
+      stat_PrevStop : Bool;
+      stat_PrevCAF : Bool;
+      stat_PrevSAN : Bool;
+      stat_ReqSendData : Bool;
+      stat_ReqStart : Bool;
+      stat_ReqStop : Bool;
+      stat_ReqCAF : Bool;
+      stat_ReqSAN : Bool;
+      stat_PendingData : String[64];
+      inst_TSEND_C {InstructionName := 'TSEND_C'; LibVersion := '3.2'} : TSEND_C;
+      inst_TRCV_C {InstructionName := 'TRCV_C'; LibVersion := '3.2'} : TRCV_C;
+      inst_RespTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      inst_PollTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      inst_ReconnectTimer {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      stat_SendDoneSeen : Bool;
+   END_VAR
+
+   VAR_TEMP
+      temp_i : Int;
+      temp_RcvLen : UDInt;
+      temp_b : Byte;
+      temp_c : Char;
+      temp_CmdStr : String[128];
+      temp_Line : String[128];
+      temp_Pos : Int;
+      temp_Rest : String[128];
+      temp_Tok : String[40];
+      temp_Timeout : Time;
+      temp_SendDone : Bool;
+      temp_SendBusy : Bool;
+      temp_SendErr : Bool;
+      temp_SendStatus : Word;
+      temp_RcvDone : Bool;
+      temp_RcvBusy : Bool;
+      temp_RcvErr : Bool;
+      temp_RcvStatus : Word;
+      temp_StrChars : Array[0..127] of Char;
+      temp_CharCnt : UInt;
+      temp_Val : DInt;
+   END_VAR
+
+   VAR CONSTANT
+      STATE_INIT : Int := 0;
+      STATE_INIT_SAN : Int := 20;
+      STATE_IDLE : Int := 30;
+      STATE_SEND : Int := 40;
+      STATE_WAIT_RESP : Int := 50;
+      STATE_FAULT : Int := 90;
+
+      CMD_NONE : Int := 0;
+      CMD_SAN : Int := 1;
+      CMD_GST : Int := 2;
+      CMD_CAF : Int := 3;
+      CMD_JDA : Int := 4;
+      CMD_SST_START : Int := 5;
+      CMD_SST_RUN : Int := 6;
+      CMD_SST_OFFLINE : Int := 7;
+
+      MAX_RETRIES : Int := 3;
+   END_VAR
+
+BEGIN
+   // Update hardware status mirror
+   #iq_DB.Status.HW_Online := #i_HW_VJ_Online;
+   #iq_DB.Status.HW_Busy := #i_HW_VJ_Busy;
+
+   IF #i_TimeoutMs < 500 THEN
+      #temp_Timeout := T#3s;
+   ELSE
+      #temp_Timeout := DINT_TO_TIME(#i_TimeoutMs);
+   END_IF;
+
+   // Latch edge-triggered external commands so none are missed during polling
+   IF #i_CmdSendData AND NOT #stat_PrevSendData THEN
+      #stat_ReqSendData := TRUE;
+      #stat_PendingData := #i_L1_Data;
+      #iq_DB.Status.DataSentOK := FALSE;
+   END_IF;
+   #stat_PrevSendData := #i_CmdSendData;
+
+   IF #i_CmdStart AND NOT #stat_PrevStart THEN
+      #stat_ReqStart := TRUE;
+   END_IF;
+   #stat_PrevStart := #i_CmdStart;
+
+   IF #i_CmdStop AND NOT #stat_PrevStop THEN
+      #stat_ReqStop := TRUE;
+   END_IF;
+   #stat_PrevStop := #i_CmdStop;
+
+   IF #i_CmdClearFaults AND NOT #stat_PrevCAF THEN
+      #stat_ReqCAF := TRUE;
+   END_IF;
+   #stat_PrevCAF := #i_CmdClearFaults;
+
+   IF #i_CmdEnableAsync AND NOT #stat_PrevSAN THEN
+      #stat_ReqSAN := TRUE;
+   END_IF;
+   #stat_PrevSAN := #i_CmdEnableAsync;
+
+   // Disable handling
+   IF NOT #i_Enable THEN
+      #stat_ConnCont := FALSE;
+      #stat_SendReq := FALSE;
+      #stat_RcvEn := FALSE;
+      #stat_State := #STATE_INIT;
+      #stat_ActiveCmd := #CMD_NONE;
+      #iq_DB.Status.Connected := FALSE;
+      #q_Connected := FALSE;
+      #q_Busy := FALSE;
+   ELSE
+      #stat_ConnCont := (#stat_State <> #STATE_FAULT);
+      #stat_RcvEn := (#stat_State <> #STATE_FAULT);
+   END_IF;
+
+   // Continuous TCP Send / Receive management (S7-1200 V4.5)
+   #inst_TSEND_C(REQ := #stat_SendReq,
+                 CONT := #stat_ConnCont,
+                 LEN := #stat_TxLen,
+                 DONE => #temp_SendDone,
+                 BUSY => #temp_SendBusy,
+                 ERROR => #temp_SendErr,
+                 STATUS => #temp_SendStatus,
+                 CONNECT := #iq_DB.ConnParam,
+                 DATA := #iq_DB.TxBuf);
+
+   #inst_TRCV_C(EN_R := #stat_RcvEn,
+                CONT := #stat_ConnCont,
+                LEN := 0,
+                ADHOC := TRUE,
+                DONE => #temp_RcvDone,
+                BUSY => #temp_RcvBusy,
+                ERROR => #temp_RcvErr,
+                STATUS => #temp_RcvStatus,
+                RCVD_LEN => #temp_RcvLen,
+                CONNECT := #iq_DB.ConnParam,
+                DATA := #iq_DB.RxBuf);
+
+   // Connection health (TRCV_C STATUS 16#7006 means actively receiving on open connection)
+   #iq_DB.Status.Connected := (#temp_RcvStatus = 16#7006) OR (#temp_RcvStatus = 16#7004) OR #temp_RcvDone OR #temp_SendDone;
+   #q_Connected := #iq_DB.Status.Connected;
+
+   // Accumulate incoming stream bytes until <CR> (16#0D); ignore <LF> (16#0A)
+   #temp_Line := '';
+   IF #temp_RcvDone AND (#temp_RcvLen > 0) THEN
+      FOR #temp_i := 0 TO UDINT_TO_INT(#temp_RcvLen) - 1 DO
+         IF #temp_i <= 255 THEN
+            #temp_b := #iq_DB.RxBuf[#temp_i];
+            IF #temp_b = 16#0D THEN
+               IF LEN(#stat_RxAccum) > 0 THEN
+                  #temp_Line := #stat_RxAccum;
+                  #stat_RxAccum := '';
+                  #iq_DB.Status.LastRxFrame := #temp_Line;
+                  // Parse async/unsolicited frames immediately
+                  IF FIND(IN1 := #temp_Line, IN2 := 'STS|') = 1 THEN
+                     // Format: STS|<state>|<err>|<job>|<batch>|<total>|
+                     #temp_Rest := DELETE(IN := #temp_Line, L := 4, P := 1);
+                     #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                     IF #temp_Pos > 1 THEN
+                        #temp_Tok := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                        #iq_DB.Status.OverallState := STRING_TO_INT(#temp_Tok);
+                        #temp_Rest := DELETE(IN := #temp_Rest, L := #temp_Pos, P := 1);
+                        #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                        IF #temp_Pos > 1 THEN
+                           #temp_Tok := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                           #iq_DB.Status.ErrorState := STRING_TO_INT(#temp_Tok);
+                           #temp_Rest := DELETE(IN := #temp_Rest, L := #temp_Pos, P := 1);
+                           #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                           IF #temp_Pos >= 1 THEN
+                              IF #temp_Pos > 1 THEN
+                                 #iq_DB.Status.CurrentJob := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                              END_IF;
+                              #temp_Rest := DELETE(IN := #temp_Rest, L := #temp_Pos, P := 1);
+                              #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                              IF #temp_Pos > 1 THEN
+                                 #temp_Tok := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                                 #iq_DB.Status.BatchCount := STRING_TO_DINT(#temp_Tok);
+                                 #temp_Rest := DELETE(IN := #temp_Rest, L := #temp_Pos, P := 1);
+                                 #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                                 IF #temp_Pos > 1 THEN
+                                    #temp_Tok := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                                    #iq_DB.Status.TotalCount := STRING_TO_DINT(#temp_Tok);
+                                 END_IF;
+                              END_IF;
+                           END_IF;
+                        END_IF;
+                     END_IF;
+                  ELSIF FIND(IN1 := #temp_Line, IN2 := 'ERS|') = 1 THEN
+                     #temp_Rest := DELETE(IN := #temp_Line, L := 4, P := 1);
+                     #temp_Pos := FIND(IN1 := #temp_Rest, IN2 := '|');
+                     IF #temp_Pos > 1 THEN
+                        #temp_Tok := LEFT(IN := #temp_Rest, L := #temp_Pos - 1);
+                        #iq_DB.Status.ErrorState := STRING_TO_INT(#temp_Tok);
+                     END_IF;
+                  END_IF;
+               END_IF;
+            ELSIF (#temp_b <> 16#0A) AND (LEN(#stat_RxAccum) < 126) THEN
+               #temp_c := BYTE_TO_CHAR(#temp_b);
+               #stat_RxAccum := CONCAT(IN1 := #stat_RxAccum, IN2 := #temp_c);
+            END_IF;
+         END_IF;
+      END_FOR;
+   END_IF;
+
+   // State Machine
+   CASE #stat_State OF
+      #STATE_INIT:
+         #stat_SendReq := FALSE;
+         #stat_ActiveCmd := #CMD_NONE;
+         #stat_RetryCount := 0;
+         #iq_DB.Status.CommFault := FALSE;
+         #iq_DB.Status.FaultID := 16#0000;
+         IF #i_Enable AND #iq_DB.Status.Connected THEN
+            #stat_State := #STATE_INIT_SAN;
+         END_IF;
+
+      #STATE_INIT_SAN:
+         // Enable Async notifications on connect: SAN|11111111111|<CR>
+         #stat_ActiveCmd := #CMD_SAN;
+         #stat_State := #STATE_SEND;
+
+      #STATE_IDLE:
+         #stat_SendReq := FALSE;
+         #inst_PollTimer(IN := TRUE, PT := T#2s);
+
+         IF #stat_ReqCAF THEN
+            #stat_ReqCAF := FALSE;
+            #stat_ActiveCmd := #CMD_CAF;
+            #stat_RetryCount := 0;
+            #stat_State := #STATE_SEND;
+         ELSIF #stat_ReqSAN THEN
+            #stat_ReqSAN := FALSE;
+            #stat_ActiveCmd := #CMD_SAN;
+            #stat_RetryCount := 0;
+            #stat_State := #STATE_SEND;
+         ELSIF #stat_ReqSendData THEN
+            #stat_ReqSendData := FALSE;
+            #stat_ActiveCmd := #CMD_JDA;
+            #stat_RetryCount := 0;
+            #stat_State := #STATE_SEND;
+         ELSIF #stat_ReqStart THEN
+            #stat_ReqStart := FALSE;
+            #stat_RetryCount := 0;
+            IF #iq_DB.Status.OverallState = 0 THEN
+               #stat_StartSeqPending := TRUE;
+               #stat_ActiveCmd := #CMD_SST_START;
+            ELSE
+               #stat_StartSeqPending := FALSE;
+               #stat_ActiveCmd := #CMD_SST_RUN;
+            END_IF;
+            #stat_State := #STATE_SEND;
+         ELSIF #stat_ReqStop THEN
+            #stat_ReqStop := FALSE;
+            #stat_StartSeqPending := FALSE;
+            #stat_ActiveCmd := #CMD_SST_OFFLINE;
+            #stat_RetryCount := 0;
+            #stat_State := #STATE_SEND;
+         ELSIF #inst_PollTimer.Q THEN
+            #inst_PollTimer(IN := FALSE, PT := T#2s);
+            #stat_ActiveCmd := #CMD_GST;
+            #stat_RetryCount := 0;
+            #stat_State := #STATE_SEND;
+         END_IF;
+
+      #STATE_SEND:
+         #inst_PollTimer(IN := FALSE, PT := T#2s);
+         // Build command frame from DB_VJ9560 constants
+         CASE #stat_ActiveCmd OF
+            #CMD_SAN:
+               #temp_CmdStr := #iq_DB.Cmd_SAN_All;
+            #CMD_GST:
+               #temp_CmdStr := #iq_DB.Cmd_GST;
+            #CMD_CAF:
+               #temp_CmdStr := #iq_DB.Cmd_CAF;
+            #CMD_JDA:
+               #temp_CmdStr := CONCAT(IN1 := #iq_DB.Cmd_JDA_Prefix, IN2 := #stat_PendingData);
+               #temp_CmdStr := CONCAT(IN1 := #temp_CmdStr, IN2 := #iq_DB.Cmd_Sep);
+            #CMD_SST_START:
+               #temp_CmdStr := #iq_DB.Cmd_SST_Start;
+            #CMD_SST_RUN:
+               #temp_CmdStr := #iq_DB.Cmd_SST_Run;
+            #CMD_SST_OFFLINE:
+               #temp_CmdStr := #iq_DB.Cmd_SST_Offline;
+         ELSE
+            #stat_State := #STATE_IDLE;
+            RETURN;
+         END_CASE;
+
+         #iq_DB.Status.LastTxFrame := #temp_CmdStr;
+         Strg_TO_Chars(Strg := #temp_CmdStr,
+                       pChars := 0,
+                       Cnt => #temp_CharCnt,
+                       Chars := #temp_StrChars);
+
+         FOR #temp_i := 0 TO UINT_TO_INT(#temp_CharCnt) - 1 DO
+            #iq_DB.TxBuf[#temp_i] := CHAR_TO_BYTE(#temp_StrChars[#temp_i]);
+         END_FOR;
+         // Append <CR> (16#0D) terminator per Zipher Text v1.37
+         #iq_DB.TxBuf[UINT_TO_INT(#temp_CharCnt)] := 16#0D;
+         #stat_TxLen := UINT_TO_UDINT(#temp_CharCnt) + 1;
+
+         #stat_SendDoneSeen := FALSE;
+         #stat_SendReq := TRUE;
+         #inst_RespTimer(IN := FALSE, PT := #temp_Timeout);
+         #stat_State := #STATE_WAIT_RESP;
+
+      #STATE_WAIT_RESP:
+         IF #temp_SendDone THEN
+            #stat_SendDoneSeen := TRUE;
+            #stat_SendReq := FALSE;
+         END_IF;
+
+         #inst_RespTimer(IN := TRUE, PT := #temp_Timeout);
+
+         // Evaluate response line
+         IF #temp_Line = 'ACK' THEN
+            #stat_SendReq := FALSE;
+            #inst_RespTimer(IN := FALSE, PT := #temp_Timeout);
+            #iq_DB.Status.LastAckOK := TRUE;
+            #iq_DB.Status.LastErr := FALSE;
+            #iq_DB.Status.CommFault := FALSE;
+            #iq_DB.Status.FaultID := 16#0000;
+            #stat_RetryCount := 0;
+
+            IF #stat_ActiveCmd = #CMD_SAN THEN
+               #iq_DB.Status.AsyncEnabled := TRUE;
+            ELSIF #stat_ActiveCmd = #CMD_JDA THEN
+               #iq_DB.Status.DataSentOK := TRUE;
+            ELSIF (#stat_ActiveCmd = #CMD_SST_START) AND #stat_StartSeqPending THEN
+               #stat_StartSeqPending := FALSE;
+               #stat_ActiveCmd := #CMD_SST_RUN;
+               #stat_State := #STATE_SEND;
+               RETURN;
+            END_IF;
+
+            #stat_ActiveCmd := #CMD_NONE;
+            #stat_State := #STATE_IDLE;
+
+         ELSIF (#stat_ActiveCmd = #CMD_GST) AND (FIND(IN1 := #temp_Line, IN2 := 'STS|') = 1) THEN
+            #stat_SendReq := FALSE;
+            #inst_RespTimer(IN := FALSE, PT := #temp_Timeout);
+            #iq_DB.Status.LastAckOK := TRUE;
+            #iq_DB.Status.LastErr := FALSE;
+            #iq_DB.Status.CommFault := FALSE;
+            #stat_RetryCount := 0;
+            #stat_ActiveCmd := #CMD_NONE;
+            #stat_State := #STATE_IDLE;
+
+         ELSIF #temp_Line = 'ERR' THEN
+            #stat_SendReq := FALSE;
+            #inst_RespTimer(IN := FALSE, PT := #temp_Timeout);
+            #iq_DB.Status.LastAckOK := FALSE;
+            #iq_DB.Status.LastErr := TRUE;
+            #iq_DB.Status.FaultID := 16#1001; // Printer returned ERR
+            #stat_StartSeqPending := FALSE;
+            #stat_ActiveCmd := #CMD_NONE;
+            #stat_State := #STATE_IDLE;
+
+         ELSIF #inst_RespTimer.Q OR #temp_SendErr THEN
+            #stat_SendReq := FALSE;
+            #inst_RespTimer(IN := FALSE, PT := #temp_Timeout);
+            #stat_RetryCount := #stat_RetryCount + 1;
+            IF #stat_RetryCount >= #MAX_RETRIES THEN
+               #iq_DB.Status.CommFault := TRUE;
+               #iq_DB.Status.FaultID := 16#1002; // TCP Timeout / Exceeded max retries
+               #stat_State := #STATE_FAULT;
+            ELSE
+               #stat_State := #STATE_SEND;
+            END_IF;
+         END_IF;
+
+      #STATE_FAULT:
+         #stat_SendReq := FALSE;
+         #stat_StartSeqPending := FALSE;
+         #inst_ReconnectTimer(IN := TRUE, PT := T#3s);
+         // Auto-reconnect after cooldown or manual Clear Faults
+         IF #inst_ReconnectTimer.Q OR #stat_ReqCAF THEN
+            #inst_ReconnectTimer(IN := FALSE, PT := T#3s);
+            #stat_State := #STATE_INIT;
+         END_IF;
+   ELSE
+      #stat_State := #STATE_INIT;
+   END_CASE;
+
+   // Outputs
+   #iq_DB.Status.RetryCount := #stat_RetryCount;
+   #q_CommFault := #iq_DB.Status.CommFault;
+   #q_DataAckOK := #iq_DB.Status.DataSentOK;
+   #q_Busy := (#stat_State = #STATE_SEND) OR (#stat_State = #STATE_WAIT_RESP);
+   #q_OverallState := #iq_DB.Status.OverallState;
+   #q_ErrorState := #iq_DB.Status.ErrorState;
+   #q_FaultID := #iq_DB.Status.FaultID;
+END_FUNCTION_BLOCK

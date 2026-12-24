@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.zap17
+*.ap17
+
+# Personal working notes
+NOTES.md
+
+# Customer specs and large reference PDFs
+*.pdf
+TiaPortalMcpServer/Reference/

@@ -1,0 +1,66 @@
+DATA_BLOCK "DB_HMI_MES"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR
+      HMI : "UDT_HMI_MES_Interface";
+   END_VAR
+BEGIN
+   HMI.L1_Data := 'LOT20261223';
+   HMI.JobName := 'THACO_L1';
+   HMI.Delay_VJ_Trig_ms := 150;        // [VERIFY ON HARDWARE]
+   HMI.Delay_DM_Trig_ms := 650;        // [VERIFY ON HARDWARE]
+   HMI.Delay_Reject_ms := 1150;        // [VERIFY ON HARDWARE]
+   HMI.Reject_Pulse_ms := 180;         // [VERIFY ON HARDWARE]
+   HMI.VJ_Trig_Pulse_ms := 80;         // [VERIFY ON HARDWARE]
+   HMI.DM_Timeout_ms := 800;           // [VERIFY ON HARDWARE]
+   HMI.VJ_Timeout_ms := 3000;          // [VERIFY ON HARDWARE]
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_VJ9560"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR
+      Data : "UDT_VJ9560_Data";
+   END_VAR
+BEGIN
+   Data.ConnParam.InterfaceId := 64;        // CPU 1214C PROFINET X1 [VERIFY ON HARDWARE]
+   Data.ConnParam.ID := 1;
+   Data.ConnParam.ConnectionType := 11;     // TCP
+   Data.ConnParam.ActiveEstablished := TRUE;
+   Data.ConnParam.RemoteAddress.ADDR[1] := 192;
+   Data.ConnParam.RemoteAddress.ADDR[2] := 168;
+   Data.ConnParam.RemoteAddress.ADDR[3] := 0;
+   Data.ConnParam.RemoteAddress.ADDR[4] := 231; // [VERIFY ON HARDWARE] Videojet LPA 9560
+   Data.ConnParam.RemotePort := 3005;       // [VERIFY ON HARDWARE] Zipher Text TCP Port
+   Data.ConnParam.LocalPort := 0;
+   Data.Cmd_GST := 'GST';
+   Data.Cmd_CAF := 'CAF';
+   Data.Cmd_SAN_All := 'SAN|11111111111|';
+   Data.Cmd_SST_Start := 'SST|1|';
+   Data.Cmd_SST_Run := 'SST|3|';
+   Data.Cmd_SST_Offline := 'SST|4|';
+   Data.Cmd_JDA_Prefix := 'JDA|L1=';
+   Data.Cmd_Sep := '|';
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_DM290"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR
+      Data : "UDT_DM290_Data";
+   END_VAR
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_Line_Tracking"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR
+      Data : "UDT_Line_Tracking";
+   END_VAR
+BEGIN
+END_DATA_BLOCK

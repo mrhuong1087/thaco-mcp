@@ -1,0 +1,10 @@
+ORGANIZATION_BLOCK "Rack_Station_Failure"
+TITLE = "Placeholder - replace with real OB86 via TIA UI"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP
+      temp_Unused : Bool;
+   END_VAR
+BEGIN
+   #temp_Unused := FALSE;
+END_ORGANIZATION_BLOCK

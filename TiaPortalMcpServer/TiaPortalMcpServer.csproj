@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <RootNamespace>TiaPortalMcpServer</RootNamespace>
+    <AssemblyName>TiaPortalMcpServer</AssemblyName>
+
+    <!-- Env-overridable TIA Portal V17 Openness paths -->
+    <TiaPortalRoot Condition="'$(TiaPortalRoot)' == ''">$(TIA_PORTAL_ROOT)</TiaPortalRoot>
+    <TiaPortalRoot Condition="'$(TiaPortalRoot)' == ''">C:\Program Files\Siemens\Automation</TiaPortalRoot>
+    <TiaPortalVersion Condition="'$(TiaPortalVersion)' == ''">$(TIA_PORTAL_VERSION)</TiaPortalVersion>
+    <TiaPortalVersion Condition="'$(TiaPortalVersion)' == ''">V17</TiaPortalVersion>
+    <TiaOpennessDir Condition="'$(TiaOpennessDir)' == ''">$(TIA_OPENNESS_DIR)</TiaOpennessDir>
+    <TiaOpennessDir Condition="'$(TiaOpennessDir)' == ''">$(TiaPortalRoot)\Portal $(TiaPortalVersion)\PublicAPI\$(TiaPortalVersion)</TiaOpennessDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Siemens.Engineering">
+      <HintPath>$(TiaOpennessDir)\Siemens.Engineering.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+
+</Project>

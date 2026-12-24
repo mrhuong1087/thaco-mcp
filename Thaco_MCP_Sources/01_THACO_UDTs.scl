@@ -1,0 +1,147 @@
+TYPE "UDT_HMI_MES_Interface"
+VERSION : 0.1
+   STRUCT
+      L1_Data : String[64];            // Data sent to Videojet LPA 9560 via JDA|L1=<data>|
+      JobName : String[32];            // Active/Target job name (for HMI/MES reference)
+      Cmd_SendData : Bool;             // Trigger JDA|L1=<data>| to VJ9560
+      Cmd_VJ_Start : Bool;             // Trigger SST|1| -> SST|3| to VJ9560
+      Cmd_VJ_Stop : Bool;              // Trigger SST|1| (Stop/Offline) to VJ9560
+      Cmd_VJ_ClearFaults : Bool;       // Trigger CAF to VJ9560
+      Cmd_VJ_EnableAsync : Bool;       // Trigger SAN|11111111111| to VJ9560
+      Cmd_ResetCounters : Bool;        // Reset production counters
+      Cmd_AckAlarm : Bool;             // Acknowledge HMI alarm
+      Cmd_Reserved : Bool;             // Spare command bit
+      Stat_LineState : Int;            // 0=IDLE,10=INIT,20=READY,30=RUN,90=FAULT,100=RESET
+      Stat_LineFaultID : Word;         // Active line fault code
+      Stat_Ready : Bool;               // System ready interlock status
+      Stat_AutoMode : Bool;            // SW1 Auto mode active
+      Stat_RejectEnabled : Bool;       // SW2 Reject & verify active
+      Stat_EStopOK : Bool;             // I0.6 NC = 1
+      Stat_VJ_Connected : Bool;        // TCP connected to 192.168.0.231:3005
+      Stat_VJ_DataVerified : Bool;     // Last JDA|L1= acknowledged with ACK
+      Stat_DM_Online : Bool;           // PROFINET DM290 OK
+      Stat_LastMatchOK : Bool;         // Last read matched ExpectedCode
+      ExpectedCode : String[64];       // Last code acknowledged by VJ9560
+      LastReadCode : String[64];       // Last code read by DM290
+      TotalTriggered : DInt;           // Total products detected on I0.0
+      TotalGood : DInt;                // Total Good Read + Exact Match
+      TotalBadRead : DInt;             // Total Bad Read / No Read
+      TotalMismatch : DInt;            // Total ReadOK but <> ExpectedCode
+      TotalMissedTrigger : DInt;       // Total Missed Trigger / Timeout fail-safe
+      TotalRejected : DInt;            // Total Reject cylinder actuations
+      Delay_VJ_Trig_ms : DInt;         // [VERIFY ON HARDWARE] Sensor -> VJ9560 Print Trig delay
+      Delay_DM_Trig_ms : DInt;         // [VERIFY ON HARDWARE] Sensor -> DM290 Camera Trig delay
+      Delay_Reject_ms : DInt;          // [VERIFY ON HARDWARE] Sensor -> Reject valve delay
+      Reject_Pulse_ms : DInt;          // [VERIFY ON HARDWARE] Reject solenoid pulse width
+      VJ_Trig_Pulse_ms : DInt;         // [VERIFY ON HARDWARE] VJ9560 Q0.0 pulse width
+      DM_Timeout_ms : DInt;            // [VERIFY ON HARDWARE] Camera decode timeout
+      VJ_Timeout_ms : DInt;            // [VERIFY ON HARDWARE] Zipher TCP response timeout
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_VJ9560_Status"
+VERSION : 0.1
+   STRUCT
+      Connected : Bool;                // TCP socket established
+      CommFault : Bool;                // Exceeded retry limit or timeout
+      LastAckOK : Bool;                // Last command received ACK
+      LastErr : Bool;                  // Last command received ERR
+      AsyncEnabled : Bool;             // SAN|11111111111| acknowledged
+      DataSentOK : Bool;               // Last JDA|L1= command ACK'd
+      HW_Online : Bool;                // Hardware input I0.3
+      HW_Busy : Bool;                  // Hardware input I0.4
+      OverallState : Int;              // Zipher state: 0=Shutdown,1=Starting,2=ShuttingDown,3=Running,4=Offline
+      ErrorState : Int;                // Zipher error: 0=None,1=Warning,2=Fault
+      CurrentJob : String[40];         // Active job reported by GST
+      BatchCount : DInt;               // Batch count reported by GST
+      TotalCount : DInt;               // Total count reported by GST
+      RetryCount : Int;                // Current retry count (max 3)
+      FaultID : Word;                  // Comm/Printer fault code
+      LastTxFrame : String[128];       // Last transmitted ASCII frame (debug)
+      LastRxFrame : String[128];       // Last received ASCII frame (debug)
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_DM290_Status"
+VERSION : 0.1
+   STRUCT
+      PN_StationLost : Bool;           // Set by OB86 when PROFINET DM290 drops
+      TriggerReady : Bool;             // Slot 2 Byte 0 Bit 0
+      TriggerAck : Bool;               // Slot 2 Byte 0 Bit 1
+      Acquiring : Bool;                // Slot 2 Byte 0 Bit 2
+      MissedAcq : Bool;                // Slot 2 Byte 0 Bit 3
+      TriggerID : UInt;                // Slot 2 Bytes 1..2
+      Decoding : Bool;                 // Slot 4 Byte 0 Bit 0
+      DecodeComplete : Bool;           // Slot 4 Byte 0 Bit 1 (toggle)
+      BufferOverrun : Bool;            // Slot 4 Byte 0 Bit 2
+      ResultsAvailable : Bool;         // Slot 4 Byte 0 Bit 3
+      GeneralFault : Bool;             // Slot 4 Byte 0 Bit 7
+      ResultID : UInt;                 // Slot 7 Bytes 0..1
+      ResultCode : Word;               // Slot 7 Bytes 2..3 (Bit0=Read,Bit3=Overrun,Bit4=Overflow)
+      ResultLength : UInt;             // Slot 7 Bytes 6..7
+      ReadOK : Bool;                   // ResultCode.X0
+      MatchOK : Bool;                  // ReadOK AND (ReadString = ExpectedCode)
+      CommTimeout : Bool;              // Trigger/Decode timeout occurred
+      ReadString : String[64];         // Parsed ASCII barcode/text string
+      MissedTriggerCount : DInt;       // Fail-safe missed trigger counter
+      FaultID : Word;                  // Camera fault code
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_FIFO_Slot"
+VERSION : 0.1
+   STRUCT
+      Active : Bool;                   // Slot occupied by a product on conveyor
+      ExpectedCode : String[64];       // Code snapshot latched at sensor edge
+      Timer_ms : DInt;                 // Elapsed ms since I0.0 rising edge
+      VJ_Fired : Bool;                 // Q0.0 print trigger already fired
+      DM_Fired : Bool;                 // DM290 camera trigger already fired
+      Inspected : Bool;                // Result received from DM290 or failed safe
+      RejectFlag : Bool;               // TRUE = reject product (Bad Read / Mismatch / Missed)
+      RejectFired : Bool;              // Q1.0 reject solenoid already triggered
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_VJ9560_Data"
+VERSION : 0.1
+   STRUCT
+      ConnParam {InstructionName := 'TCON_IP_v4'; LibVersion := '1.0'} : TCON_IP_v4;
+      Cmd_GST : String[16];
+      Cmd_CAF : String[16];
+      Cmd_SAN_All : String[24];
+      Cmd_SST_Start : String[16];
+      Cmd_SST_Run : String[16];
+      Cmd_SST_Offline : String[16];
+      Cmd_JDA_Prefix : String[16];
+      Cmd_Sep : String[4];
+      TxBuf : Array[0..255] of Byte;
+      RxBuf : Array[0..255] of Byte;
+      Status : "UDT_VJ9560_Status";
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_DM290_Data"
+VERSION : 0.1
+   STRUCT
+      Status : "UDT_DM290_Status";
+      RawResultBytes : Array[0..63] of Byte;
+      RawUserDataBytes : Array[0..63] of Byte;
+   END_STRUCT;
+END_TYPE
+
+TYPE "UDT_Line_Tracking"
+VERSION : 0.1
+   STRUCT
+      State : Int;
+      FaultID : Word;
+      ActiveExpectedCode : String[64];
+      DataVerified : Bool;
+      ActiveSlotCount : Int;
+      PendingRejectCount : Int;
+      Cmd_VJ_Start : Bool;
+      Cmd_VJ_Stop : Bool;
+      Cmd_VJ_ClearFaults : Bool;
+      DM_TriggerReq : Bool;
+      FIFO : Array[0..31] of "UDT_FIFO_Slot";
+   END_STRUCT;
+END_TYPE

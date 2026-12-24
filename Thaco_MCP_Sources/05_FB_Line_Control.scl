@@ -1,0 +1,366 @@
+FUNCTION_BLOCK "FB_Line_Control"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      i_SensorTrigger : Bool;          // I0.0 product sensor
+      i_EStopOK : Bool;                // I0.6 NC (1=OK, 0=E-Stop pressed)
+      i_SW1_NO : Bool;                 // I0.7 Auto/Manual NO
+      i_SW1_NC : Bool;                 // I1.0 Auto/Manual NC
+      i_SW2_NO : Bool;                 // I1.1 Reject+Verify Enable NO
+      i_SW2_NC : Bool;                 // I1.2 Reject+Verify Enable NC
+      i_BtnGreen : Bool;               // I1.3 Start
+      i_BtnYel : Bool;                 // I1.4 Reset Faults
+      i_BtnRed : Bool;                 // I1.5 Stop
+      i_VJ_Connected : Bool;
+      i_VJ_CommFault : Bool;
+      i_VJ_HW_Online : Bool;           // I0.3
+      i_VJ_DataVerified : Bool;
+      i_DM_StationLost : Bool;
+      i_DM_InspectionDone : Bool;
+      i_DM_Pass : Bool;
+      i_DM_BadRead : Bool;
+      i_DM_Mismatch : Bool;
+      i_DM_MissedTrigger : Bool;
+      i_DM_Reject : Bool;
+      i_DM_ReadString : String[64];
+      i_CycleMs : DInt;                // Delta time since last OB1 call (ms)
+   END_VAR
+
+   VAR_OUTPUT
+      q_VJ_Trig : Bool;                // Q0.0
+      q_DM_TriggerReq : Bool;          // Rising-edge request to FB_DM290_Profinet
+      q_Reject : Bool;                 // Q1.0
+      q_Ready : Bool;                  // Q1.1 Interlock to conveyor/host
+      q_AL_Green : Bool;               // Q0.2 Tower green
+      q_AL_Yel : Bool;                 // Q0.3 Tower yellow
+      q_AL_Red : Bool;                 // Q0.4 Tower red
+      q_ST_Green : Bool;               // Q0.5 Panel lamp green
+      q_ST_Yel : Bool;                 // Q0.6 Panel lamp yellow
+      q_ST_Red : Bool;                 // Q0.7 Panel lamp red
+      q_CmdVJ_ClearFaults : Bool;      // Trigger CAF on Reset button
+      q_CmdVJ_Start : Bool;            // Trigger SST|1|->SST|3| on Start
+      q_CmdVJ_Stop : Bool;             // Trigger SST|4| on Stop
+      q_ActiveExpectedCode : String[64];
+   END_VAR
+
+   VAR_IN_OUT
+      iq_HMI : "UDT_HMI_MES_Interface";
+      iq_Track : "UDT_Line_Tracking";
+   END_VAR
+
+   VAR
+      stat_State : Int;                // 0=IDLE,10=INIT,20=READY,30=RUNNING,90=FAULT,100=RESET
+      stat_PrevSensor : Bool;
+      stat_PrevGreen : Bool;
+      stat_PrevYel : Bool;
+      stat_PrevRed : Bool;
+      stat_PrevResetCnt : Bool;
+      stat_VJ_PulseRem : DInt;
+      stat_Rej_PulseRem : DInt;
+      stat_BlinkTimer : DInt;
+      stat_Blink : Bool;
+      stat_DM_ActiveSlot : Int;
+      stat_FaultID : Word;
+      stat_ExpectedCode : String[64];
+   END_VAR
+
+   VAR_TEMP
+      temp_i : Int;
+      temp_Dt : DInt;
+      temp_AutoMode : Bool;
+      temp_SW1_Fault : Bool;
+      temp_RejectEnabled : Bool;
+      temp_SW2_Fault : Bool;
+      temp_GreenEdge : Bool;
+      temp_YelEdge : Bool;
+      temp_RedEdge : Bool;
+      temp_SensorEdge : Bool;
+      temp_Inserted : Bool;
+      temp_ActiveCount : Int;
+      temp_PendingRej : Int;
+   END_VAR
+
+   VAR CONSTANT
+      STATE_IDLE : Int := 0;
+      STATE_INIT : Int := 10;
+      STATE_READY : Int := 20;
+      STATE_RUNNING : Int := 30;
+      STATE_FAULT : Int := 90;
+      STATE_RESET : Int := 100;
+   END_VAR
+
+BEGIN
+   // Safe delta time clamp (1..100 ms)
+   #temp_Dt := #i_CycleMs;
+   IF #temp_Dt < 1 THEN
+      #temp_Dt := 1;
+   ELSIF #temp_Dt > 100 THEN
+      #temp_Dt := 100;
+   END_IF;
+
+   // 500 ms blink clock for alarms/warnings
+   #stat_BlinkTimer := #stat_BlinkTimer + #temp_Dt;
+   IF #stat_BlinkTimer >= 500 THEN
+      #stat_BlinkTimer := 0;
+      #stat_Blink := NOT #stat_Blink;
+   END_IF;
+
+   // Evaluate dual-contact selector switches (wire-break / conflict check)
+   #temp_SW1_Fault := (#i_SW1_NO = #i_SW1_NC);
+   #temp_AutoMode := #i_SW1_NO AND NOT #i_SW1_NC;
+
+   #temp_SW2_Fault := (#i_SW2_NO = #i_SW2_NC);
+   #temp_RejectEnabled := #i_SW2_NO AND NOT #i_SW2_NC;
+
+   // Button & sensor rising edges
+   #temp_GreenEdge  := #i_BtnGreen AND NOT #stat_PrevGreen;
+   #temp_YelEdge    := #i_BtnYel AND NOT #stat_PrevYel;
+   #temp_RedEdge    := #i_BtnRed AND NOT #stat_PrevRed;
+   #temp_SensorEdge := #i_SensorTrigger AND NOT #stat_PrevSensor;
+
+   #stat_PrevGreen  := #i_BtnGreen;
+   #stat_PrevYel    := #i_BtnYel;
+   #stat_PrevRed    := #i_BtnRed;
+   #stat_PrevSensor := #i_SensorTrigger;
+
+   // Clear 1-scan command outputs
+   #q_CmdVJ_ClearFaults := FALSE;
+   #q_CmdVJ_Start := FALSE;
+   #q_CmdVJ_Stop := FALSE;
+   #q_DM_TriggerReq := FALSE;
+
+   // Reset counters command
+   IF #iq_HMI.Cmd_ResetCounters AND NOT #stat_PrevResetCnt THEN
+      #iq_HMI.TotalTriggered := 0;
+      #iq_HMI.TotalGood := 0;
+      #iq_HMI.TotalBadRead := 0;
+      #iq_HMI.TotalMismatch := 0;
+      #iq_HMI.TotalMissedTrigger := 0;
+      #iq_HMI.TotalRejected := 0;
+   END_IF;
+   #stat_PrevResetCnt := #iq_HMI.Cmd_ResetCounters;
+
+   // Update expected code when HMI/MES data is verified
+   IF #i_VJ_DataVerified THEN
+      #stat_ExpectedCode := #iq_HMI.L1_Data;
+      #iq_HMI.ExpectedCode := #stat_ExpectedCode;
+      #iq_Track.ActiveExpectedCode := #stat_ExpectedCode;
+      #iq_Track.DataVerified := TRUE;
+   END_IF;
+   #q_ActiveExpectedCode := #stat_ExpectedCode;
+
+   // Immediate E-Stop override (Fail-Safe)
+   IF NOT #i_EStopOK THEN
+      #stat_FaultID := 16#0001;        // E-Stop active
+      #stat_State := #STATE_FAULT;
+      #stat_VJ_PulseRem := 0;
+      #stat_Rej_PulseRem := 0;
+   END_IF;
+
+   // PackML/Grafcet State Machine
+   CASE #stat_State OF
+      #STATE_IDLE:
+         IF #i_EStopOK THEN
+            #stat_State := #STATE_INIT;
+         END_IF;
+
+      #STATE_INIT:
+         #stat_FaultID := 16#0000;
+         #stat_DM_ActiveSlot := -1;
+         IF #i_EStopOK THEN
+            #stat_State := #STATE_READY;
+         END_IF;
+
+      #STATE_READY:
+         IF #i_DM_StationLost THEN
+            #stat_FaultID := 16#0002;  // PROFINET DM290 Station Lost
+            #stat_State := #STATE_FAULT;
+         ELSIF #i_VJ_CommFault THEN
+            #stat_FaultID := 16#0003;  // Videojet TCP Comm Fault
+            #stat_State := #STATE_FAULT;
+         ELSIF #temp_GreenEdge THEN
+            #q_CmdVJ_Start := TRUE;
+            #stat_State := #STATE_RUNNING;
+         END_IF;
+
+      #STATE_RUNNING:
+         IF #temp_RedEdge THEN
+            #q_CmdVJ_Stop := TRUE;
+            #stat_State := #STATE_READY;
+         ELSIF #i_DM_StationLost THEN
+            #stat_FaultID := 16#0002;
+            #stat_State := #STATE_FAULT;
+         ELSIF #i_VJ_CommFault THEN
+            #stat_FaultID := 16#0003;
+            #stat_State := #STATE_FAULT;
+         END_IF;
+
+      #STATE_FAULT:
+         // Clear active FIFO outputs immediately on fault
+         IF #temp_YelEdge OR #iq_HMI.Cmd_AckAlarm THEN
+            #q_CmdVJ_ClearFaults := TRUE;
+            #stat_State := #STATE_RESET;
+         END_IF;
+
+      #STATE_RESET:
+         // Clear stuck FIFO slots on recovery
+         FOR #temp_i := 0 TO 31 DO
+            #iq_Track.FIFO[#temp_i].Active := FALSE;
+            #iq_Track.FIFO[#temp_i].Timer_ms := 0;
+            #iq_Track.FIFO[#temp_i].VJ_Fired := FALSE;
+            #iq_Track.FIFO[#temp_i].DM_Fired := FALSE;
+            #iq_Track.FIFO[#temp_i].Inspected := FALSE;
+            #iq_Track.FIFO[#temp_i].RejectFlag := FALSE;
+            #iq_Track.FIFO[#temp_i].RejectFired := FALSE;
+         END_FOR;
+         #stat_DM_ActiveSlot := -1;
+         IF #i_EStopOK AND NOT #i_DM_StationLost AND NOT #i_VJ_CommFault THEN
+            #stat_FaultID := 16#0000;
+            #stat_State := #STATE_READY;
+         ELSE
+            #stat_State := #STATE_FAULT;
+         END_IF;
+   ELSE
+      #stat_State := #STATE_IDLE;
+   END_CASE;
+
+   // Capture new product into FIFO on I0.0 rising edge while RUNNING
+   IF (#stat_State = #STATE_RUNNING) AND #temp_SensorEdge THEN
+      #temp_Inserted := FALSE;
+      FOR #temp_i := 0 TO 31 DO
+         IF NOT #iq_Track.FIFO[#temp_i].Active THEN
+            #iq_Track.FIFO[#temp_i].Active := TRUE;
+            #iq_Track.FIFO[#temp_i].ExpectedCode := #stat_ExpectedCode;
+            #iq_Track.FIFO[#temp_i].Timer_ms := 0;
+            #iq_Track.FIFO[#temp_i].VJ_Fired := FALSE;
+            #iq_Track.FIFO[#temp_i].DM_Fired := FALSE;
+            #iq_Track.FIFO[#temp_i].Inspected := FALSE;
+            #iq_Track.FIFO[#temp_i].RejectFlag := FALSE;
+            #iq_Track.FIFO[#temp_i].RejectFired := FALSE;
+            #iq_HMI.TotalTriggered := #iq_HMI.TotalTriggered + 1;
+            #temp_Inserted := TRUE;
+            EXIT;
+         END_IF;
+      END_FOR;
+      IF NOT #temp_Inserted THEN
+         // FIFO full -> Fault
+         #stat_FaultID := 16#0004;
+         #stat_State := #STATE_FAULT;
+      END_IF;
+   END_IF;
+
+   // Attach DM290 inspection result to active slot
+   IF #i_DM_InspectionDone THEN
+      #iq_HMI.LastReadCode := #i_DM_ReadString;
+      #iq_HMI.Stat_LastMatchOK := #i_DM_Pass;
+      IF #i_DM_Pass THEN
+         #iq_HMI.TotalGood := #iq_HMI.TotalGood + 1;
+      ELSIF #i_DM_BadRead THEN
+         #iq_HMI.TotalBadRead := #iq_HMI.TotalBadRead + 1;
+      ELSIF #i_DM_Mismatch THEN
+         #iq_HMI.TotalMismatch := #iq_HMI.TotalMismatch + 1;
+      ELSIF #i_DM_MissedTrigger THEN
+         #iq_HMI.TotalMissedTrigger := #iq_HMI.TotalMissedTrigger + 1;
+      END_IF;
+
+      IF (#stat_DM_ActiveSlot >= 0) AND (#stat_DM_ActiveSlot <= 31) THEN
+         #iq_Track.FIFO[#stat_DM_ActiveSlot].Inspected := TRUE;
+         #iq_Track.FIFO[#stat_DM_ActiveSlot].RejectFlag := #i_DM_Reject;
+         #stat_DM_ActiveSlot := -1;
+      END_IF;
+   END_IF;
+
+   // Advance all active FIFO slots
+   #temp_ActiveCount := 0;
+   #temp_PendingRej := 0;
+   FOR #temp_i := 0 TO 31 DO
+      IF #iq_Track.FIFO[#temp_i].Active THEN
+         #temp_ActiveCount := #temp_ActiveCount + 1;
+         #iq_Track.FIFO[#temp_i].Timer_ms := #iq_Track.FIFO[#temp_i].Timer_ms + #temp_Dt;
+
+         // 1. Print Trigger (Q0.0 VJ_TRIG)
+         IF (NOT #iq_Track.FIFO[#temp_i].VJ_Fired) AND
+            (#iq_Track.FIFO[#temp_i].Timer_ms >= #iq_HMI.Delay_VJ_Trig_ms) THEN
+            #iq_Track.FIFO[#temp_i].VJ_Fired := TRUE;
+            #stat_VJ_PulseRem := #iq_HMI.VJ_Trig_Pulse_ms;
+         END_IF;
+
+         // 2. Camera Trigger (DM290 PROFINET)
+         IF (NOT #iq_Track.FIFO[#temp_i].DM_Fired) AND
+            (#iq_Track.FIFO[#temp_i].Timer_ms >= #iq_HMI.Delay_DM_Trig_ms) THEN
+            #iq_Track.FIFO[#temp_i].DM_Fired := TRUE;
+            IF #temp_RejectEnabled THEN
+               #stat_ExpectedCode := #iq_Track.FIFO[#temp_i].ExpectedCode;
+               #stat_DM_ActiveSlot := #temp_i;
+               #q_DM_TriggerReq := TRUE;
+            ELSE
+               // Camera/Reject disabled via SW2 -> mark pass (bypass)
+               #iq_Track.FIFO[#temp_i].Inspected := TRUE;
+               #iq_Track.FIFO[#temp_i].RejectFlag := FALSE;
+            END_IF;
+         END_IF;
+
+         // 3. Reject Trigger (Q1.0 REJECT) — Fail-Safe: reject if not inspected in time
+         IF (NOT #iq_Track.FIFO[#temp_i].RejectFired) AND
+            (#iq_Track.FIFO[#temp_i].Timer_ms >= #iq_HMI.Delay_Reject_ms) THEN
+            #iq_Track.FIFO[#temp_i].RejectFired := TRUE;
+            IF #temp_RejectEnabled AND (#iq_Track.FIFO[#temp_i].RejectFlag OR NOT #iq_Track.FIFO[#temp_i].Inspected) THEN
+               #stat_Rej_PulseRem := #iq_HMI.Reject_Pulse_ms;
+               #iq_HMI.TotalRejected := #iq_HMI.TotalRejected + 1;
+            END_IF;
+            #iq_Track.FIFO[#temp_i].Active := FALSE;
+         ELSIF #iq_Track.FIFO[#temp_i].RejectFlag THEN
+            #temp_PendingRej := #temp_PendingRej + 1;
+         END_IF;
+      END_IF;
+   END_FOR;
+
+   // Pulse timers for physical outputs
+   IF #stat_VJ_PulseRem > 0 THEN
+      #q_VJ_Trig := (#stat_State = #STATE_RUNNING) AND #i_EStopOK;
+      #stat_VJ_PulseRem := #stat_VJ_PulseRem - #temp_Dt;
+      IF #stat_VJ_PulseRem < 0 THEN #stat_VJ_PulseRem := 0; END_IF;
+   ELSE
+      #q_VJ_Trig := FALSE;
+   END_IF;
+
+   IF #stat_Rej_PulseRem > 0 THEN
+      #q_Reject := #i_EStopOK;
+      #stat_Rej_PulseRem := #stat_Rej_PulseRem - #temp_Dt;
+      IF #stat_Rej_PulseRem < 0 THEN #stat_Rej_PulseRem := 0; END_IF;
+   ELSE
+      #q_Reject := FALSE;
+   END_IF;
+
+   // Interlock Ready (Q1.1) — only TRUE when safe & ready to run conveyor
+   #q_Ready := (#stat_State = #STATE_RUNNING)
+               AND #i_EStopOK
+               AND NOT #i_DM_StationLost
+               AND NOT #i_VJ_CommFault
+               AND #i_VJ_Connected;
+
+   // Tower Light (Q0.2..Q0.4) & Panel Lamps (Q0.5..Q0.7)
+   #q_AL_Green := (#stat_State = #STATE_RUNNING);
+   #q_AL_Yel   := (#stat_State = #STATE_READY) OR (#temp_SW1_Fault OR #temp_SW2_Fault) OR (NOT #temp_RejectEnabled AND #stat_Blink);
+   #q_AL_Red   := (#stat_State = #STATE_FAULT) AND #stat_Blink;
+
+   #q_ST_Green := (#stat_State = #STATE_RUNNING);
+   #q_ST_Yel   := (#stat_State = #STATE_READY) OR (#stat_State = #STATE_FAULT AND #stat_Blink);
+   #q_ST_Red   := (#stat_State = #STATE_FAULT);
+
+   // Mirror state to DBs
+   #iq_Track.State := #stat_State;
+   #iq_Track.FaultID := #stat_FaultID;
+   #iq_Track.ActiveSlotCount := #temp_ActiveCount;
+   #iq_Track.PendingRejectCount := #temp_PendingRej;
+
+   #iq_HMI.Stat_LineState := #stat_State;
+   #iq_HMI.Stat_LineFaultID := #stat_FaultID;
+   #iq_HMI.Stat_Ready := #q_Ready;
+   #iq_HMI.Stat_AutoMode := #temp_AutoMode;
+   #iq_HMI.Stat_RejectEnabled := #temp_RejectEnabled;
+   #iq_HMI.Stat_EStopOK := #i_EStopOK;
+   #iq_HMI.Stat_VJ_Connected := #i_VJ_Connected;
+   #iq_HMI.Stat_VJ_DataVerified := #i_VJ_DataVerified;
+   #iq_HMI.Stat_DM_Online := NOT #i_DM_StationLost;
+END_FUNCTION_BLOCK

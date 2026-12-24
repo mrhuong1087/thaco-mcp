@@ -1,0 +1,215 @@
+ORGANIZATION_BLOCK "Startup"
+TITLE = "Complete Restart"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP
+      temp_i : Int;
+   END_VAR
+BEGIN
+   // Initialize Videojet LPA 9560 TCP/IP parameters [VERIFY ON HARDWARE]
+   "DB_VJ9560".Data.ConnParam.InterfaceId := 64;
+   "DB_VJ9560".Data.ConnParam.ID := 1;
+   "DB_VJ9560".Data.ConnParam.ConnectionType := 11;
+   "DB_VJ9560".Data.ConnParam.ActiveEstablished := TRUE;
+   "DB_VJ9560".Data.ConnParam.RemoteAddress.ADDR[1] := 192;
+   "DB_VJ9560".Data.ConnParam.RemoteAddress.ADDR[2] := 168;
+   "DB_VJ9560".Data.ConnParam.RemoteAddress.ADDR[3] := 0;
+   "DB_VJ9560".Data.ConnParam.RemoteAddress.ADDR[4] := 231;
+   "DB_VJ9560".Data.ConnParam.RemotePort := 3005;
+   "DB_VJ9560".Data.ConnParam.LocalPort := 0;
+
+   // Initialize safe default timings if zero [VERIFY ON HARDWARE]
+   IF "DB_HMI_MES".HMI.Delay_VJ_Trig_ms <= 0 THEN
+      "DB_HMI_MES".HMI.Delay_VJ_Trig_ms := 150;
+   END_IF;
+   IF "DB_HMI_MES".HMI.Delay_DM_Trig_ms <= 0 THEN
+      "DB_HMI_MES".HMI.Delay_DM_Trig_ms := 650;
+   END_IF;
+   IF "DB_HMI_MES".HMI.Delay_Reject_ms <= 0 THEN
+      "DB_HMI_MES".HMI.Delay_Reject_ms := 1150;
+   END_IF;
+   IF "DB_HMI_MES".HMI.Reject_Pulse_ms <= 0 THEN
+      "DB_HMI_MES".HMI.Reject_Pulse_ms := 180;
+   END_IF;
+   IF "DB_HMI_MES".HMI.VJ_Trig_Pulse_ms <= 0 THEN
+      "DB_HMI_MES".HMI.VJ_Trig_Pulse_ms := 80;
+   END_IF;
+   IF "DB_HMI_MES".HMI.DM_Timeout_ms <= 0 THEN
+      "DB_HMI_MES".HMI.DM_Timeout_ms := 800;
+   END_IF;
+   IF "DB_HMI_MES".HMI.VJ_Timeout_ms <= 0 THEN
+      "DB_HMI_MES".HMI.VJ_Timeout_ms := 3000;
+   END_IF;
+
+   // Clear FIFO tracking slots on startup
+   FOR #temp_i := 0 TO 31 DO
+      "DB_Line_Tracking".Data.FIFO[#temp_i].Active := FALSE;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].Timer_ms := 0;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].VJ_Fired := FALSE;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].DM_Fired := FALSE;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].Inspected := FALSE;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].RejectFlag := FALSE;
+      "DB_Line_Tracking".Data.FIFO[#temp_i].RejectFired := FALSE;
+   END_FOR;
+   "DB_DM290".Data.Status.PN_StationLost := FALSE;
+   "DB_Line_Tracking".Data.DataVerified := FALSE;
+END_ORGANIZATION_BLOCK
+
+DATA_BLOCK "Inst_VJ9560_ZipherTCP"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_VJ9560_ZipherTCP"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "Inst_DM290_Profinet"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_DM290_Profinet"
+BEGIN
+END_DATA_BLOCK
+
+DATA_BLOCK "Inst_Line_Control"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"FB_Line_Control"
+BEGIN
+END_DATA_BLOCK
+
+ORGANIZATION_BLOCK "Main"
+TITLE = "Main Program Sweep (Cycle)"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP
+      temp_CycleMs : DInt;
+      temp_DM_Busy : Bool;
+      temp_DM_Done : Bool;
+      temp_DM_Pass : Bool;
+      temp_DM_BadRead : Bool;
+      temp_DM_Mismatch : Bool;
+      temp_DM_Missed : Bool;
+      temp_DM_Reject : Bool;
+      temp_DM_ReadStr : String[64];
+      temp_DM_AcqCtrl : Byte;
+      temp_DM_ResCtrl : Byte;
+      temp_DM_ResultBytes : Array[0..63] of Byte;
+      temp_i : Int;
+      temp_VJ_Conn : Bool;
+      temp_VJ_CommFault : Bool;
+      temp_VJ_DataAckOK : Bool;
+      temp_VJ_Busy : Bool;
+      temp_VJ_State : Int;
+      temp_VJ_ErrState : Int;
+      temp_VJ_FaultID : Word;
+   END_VAR
+
+BEGIN
+   // Fixed cycle estimate for timer accumulator (10 ms conservative) [VERIFY ON HARDWARE]
+   #temp_CycleMs := 10;
+
+   // Copy DM290 PROFINET Slot 7 Result Data payload (%IB76..%IB139 -> Array[0..63])
+   FOR #temp_i := 0 TO 63 DO
+      #temp_DM_ResultBytes[#temp_i] := PEEK_BYTE(area := 16#81, dbNumber := 0, byteOffset := 76 + #temp_i);
+   END_FOR;
+
+   // 1. Videojet LPA 9560 Zipher Text TCP/IP (192.168.0.231:3005)
+   "Inst_VJ9560_ZipherTCP"(
+      i_Enable := TRUE,
+      i_L1_Data := "DB_HMI_MES".HMI.L1_Data,
+      i_CmdSendData := "DB_HMI_MES".HMI.Cmd_SendData,
+      i_CmdStart := "DB_HMI_MES".HMI.Cmd_VJ_Start OR "DB_Line_Tracking".Data.Cmd_VJ_Start,
+      i_CmdStop := "DB_HMI_MES".HMI.Cmd_VJ_Stop OR "DB_Line_Tracking".Data.Cmd_VJ_Stop,
+      i_CmdClearFaults := "DB_HMI_MES".HMI.Cmd_VJ_ClearFaults OR "DB_Line_Tracking".Data.Cmd_VJ_ClearFaults,
+      i_CmdEnableAsync := "DB_HMI_MES".HMI.Cmd_VJ_EnableAsync,
+      i_HW_VJ_Online := "I_VJ_ONLINE",
+      i_HW_VJ_Busy := "I_VJ_BUSY",
+      i_TimeoutMs := "DB_HMI_MES".HMI.VJ_Timeout_ms,
+      q_Connected => #temp_VJ_Conn,
+      q_CommFault => #temp_VJ_CommFault,
+      q_DataAckOK => #temp_VJ_DataAckOK,
+      q_Busy => #temp_VJ_Busy,
+      q_OverallState => #temp_VJ_State,
+      q_ErrorState => #temp_VJ_ErrState,
+      q_FaultID => #temp_VJ_FaultID,
+      iq_DB := "DB_VJ9560".Data
+   );
+
+   // 2. Cognex DataMan DM290 PROFINET IO (192.168.0.232, Slots 1..5 at I2/Q2, Slot 7 at IB68..IB139)
+   "Inst_DM290_Profinet"(
+      i_Enable := TRUE,
+      i_TriggerReq := "DB_Line_Tracking".Data.DM_TriggerReq,
+      i_ExpectedCode := "DB_Line_Tracking".Data.ActiveExpectedCode,
+      i_TimeoutMs := "DB_HMI_MES".HMI.DM_Timeout_ms,
+      i_PN_StationLost := "DB_DM290".Data.Status.PN_StationLost,
+      i_HW_GoodRead := "I_GOOD_READ",
+      i_HW_BadRead := "I_BAD_READ",
+      i_PN_AcqStatus := %IB2,
+      i_PN_TriggerID := %IW3,
+      i_PN_ResStatus := %IB5,
+      i_PN_ResultID := %IW68,
+      i_PN_ResultCode := %IW70,
+      i_PN_ResultLength := %IW74,
+      i_PN_ResultData := #temp_DM_ResultBytes,
+      q_PN_AcqCtrl => #temp_DM_AcqCtrl,
+      q_PN_ResCtrl => #temp_DM_ResCtrl,
+      q_HW_DM_Trig => "Q_DM_TRIG",
+      q_Busy => #temp_DM_Busy,
+      q_InspectionDone => #temp_DM_Done,
+      q_Pass => #temp_DM_Pass,
+      q_BadRead => #temp_DM_BadRead,
+      q_Mismatch => #temp_DM_Mismatch,
+      q_MissedTrigger => #temp_DM_Missed,
+      q_Reject => #temp_DM_Reject,
+      q_ReadString => #temp_DM_ReadStr,
+      iq_DB := "DB_DM290".Data
+   );
+
+   // Write DM290 PROFINET Control outputs
+   %QB2 := #temp_DM_AcqCtrl;
+   %QB3 := #temp_DM_ResCtrl;
+
+   // 3. Line State Machine, Cabinet Panel, FIFO Tracking & Fail-Safe Reject
+   "Inst_Line_Control"(
+      i_SensorTrigger := "I_TRIGGER",
+      i_EStopOK := "I_ESTOP",
+      i_SW1_NO := "I_SW1_NO",
+      i_SW1_NC := "I_SW1_NC",
+      i_SW2_NO := "I_SW2_NO",
+      i_SW2_NC := "I_SW2_NC",
+      i_BtnGreen := "I_BTN_GREEN",
+      i_BtnYel := "I_BTN_YEL",
+      i_BtnRed := "I_BTN_RED",
+      i_VJ_Connected := #temp_VJ_Conn,
+      i_VJ_CommFault := #temp_VJ_CommFault,
+      i_VJ_HW_Online := "I_VJ_ONLINE",
+      i_VJ_DataVerified := #temp_VJ_DataAckOK,
+      i_DM_StationLost := "DB_DM290".Data.Status.PN_StationLost,
+      i_DM_InspectionDone := #temp_DM_Done,
+      i_DM_Pass := #temp_DM_Pass,
+      i_DM_BadRead := #temp_DM_BadRead,
+      i_DM_Mismatch := #temp_DM_Mismatch,
+      i_DM_MissedTrigger := #temp_DM_Missed,
+      i_DM_Reject := #temp_DM_Reject,
+      i_DM_ReadString := #temp_DM_ReadStr,
+      i_CycleMs := #temp_CycleMs,
+      q_VJ_Trig => "Q_VJ_TRIG",
+      q_DM_TriggerReq => "DB_Line_Tracking".Data.DM_TriggerReq,
+      q_Reject => "Q_REJECT",
+      q_Ready => "Q_READY",
+      q_AL_Green => "Q_AL_GREEN",
+      q_AL_Yel => "Q_AL_YEL",
+      q_AL_Red => "Q_AL_RED",
+      q_ST_Green => "Q_ST_GREEN",
+      q_ST_Yel => "Q_ST_YEL",
+      q_ST_Red => "Q_ST_RED",
+      q_CmdVJ_ClearFaults => "DB_Line_Tracking".Data.Cmd_VJ_ClearFaults,
+      q_CmdVJ_Start => "DB_Line_Tracking".Data.Cmd_VJ_Start,
+      q_CmdVJ_Stop => "DB_Line_Tracking".Data.Cmd_VJ_Stop,
+      q_ActiveExpectedCode => "DB_Line_Tracking".Data.ActiveExpectedCode,
+      iq_HMI := "DB_HMI_MES".HMI,
+      iq_Track := "DB_Line_Tracking".Data
+   );
+END_ORGANIZATION_BLOCK
